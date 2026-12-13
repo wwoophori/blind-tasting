@@ -54,6 +54,40 @@ def wordcloud_image(words: tuple, font: str):
     return wc.to_image()
 
 
+DECISION_COLORS = {"산다": "#00BF63", "고민": "#F5C518", "안산다": "#FF3131", "기타/무응답": "#B0B0B0"}
+PERSON_SVG = (
+    '<svg viewBox="-1 0 26 48" width="{w}" height="{h}" fill="{c}" aria-hidden="true">'
+    '<circle cx="12" cy="6" r="5.5"/>'
+    '<path d="M5 13h14a3 3 0 0 1 3 3l2.2 11a1.6 1.6 0 0 1-3.1.7L18.5 19v26a2.5 2.5 0 0 1-5 0V31h-3v14'
+    'a2.5 2.5 0 0 1-5 0V19l-2.6 8.7a1.6 1.6 0 0 1-3.1-.7L2 16a3 3 0 0 1 3-3z"/></svg>'
+)
+
+
+def purchase_pictogram(dist: pd.Series) -> str:
+    """사람 아이콘 1개 = 응답자 1명. 산다/고민/안산다 묶음마다 위에 이름과 인원."""
+    total = int(dist.sum())
+    w = 42 if total <= 16 else 34 if total <= 24 else 26 if total <= 40 else 18   # 인원이 많으면 아이콘을 작게
+    h = round(w * 48 / 26)
+    groups = []
+    for label, n in dist.items():
+        n = int(n)
+        if n == 0:
+            continue
+        color = DECISION_COLORS.get(label, "#B0B0B0")
+        icons = "".join(PERSON_SVG.format(w=w, h=h, c=color) for _ in range(n))
+        groups.append(
+            f'<div style="flex:{n} 1 0;min-width:{max(2, min(n, 3)) * (w + 4)}px;text-align:center">'
+            f'<div style="font-size:1.5rem;font-weight:700;line-height:1.2">{label}</div>'
+            f'<div style="color:{color};font-weight:700;margin-bottom:8px">'
+            f'{n}명 <span style="color:#888;font-weight:400">({n / total * 100:.0f}%)</span></div>'
+            f'<div style="display:flex;flex-wrap:wrap;justify-content:center;gap:4px">{icons}</div></div>'
+        )
+    return (
+        f'<div style="font-family:inherit;margin:4px 0 20px">'
+        f'<div style="display:flex;flex-wrap:wrap;gap:28px;align-items:flex-end">{"".join(groups)}</div></div>'
+    )
+
+
 def won(v) -> str:
     return "—" if pd.isna(v) else f"{v:,.0f}원"
 
@@ -125,22 +159,14 @@ if "eval" in res:
     cols[-1].metric("구매의사 점수", f"{ev['purchase_ratio']:.1f}%",
                     help="산다=1, 고민=0.7, 안산다=0 으로 계산한 평균")
 
-    left, right = st.columns([1, 1.4])
-    with left:
-        d = ev["decision_dist"]
-        d = d[d > 0]
-        fig = go.Figure(go.Bar(
-            x=d.values, y=d.index, orientation="h", text=d.values, textposition="outside",
-            marker_color=[{"산다": "#2E7D32", "고민": "#F9A825", "안산다": "#C62828"}.get(i, "#9E9E9E") for i in d.index],
-        ))
-        fig.update_layout(title="구매의사", yaxis=dict(autorange="reversed"), xaxis_title="인원")
-        show(fig, 260)
-    with right:
-        pt = ev["price_table"].copy()
-        for c in ["최소", "최대", "평균"]:
-            pt[c] = pt[c].map(won)
-        st.markdown("**가격** (0원은 무응답으로 제외)")
-        st.dataframe(pt, hide_index=True, width="stretch")
+    st.markdown(f"**구매의사** (응답 {int(ev['decision_dist'].sum())}명)")
+    st.markdown(purchase_pictogram(ev["decision_dist"]), unsafe_allow_html=True)
+
+    pt = ev["price_table"].copy()
+    for c in ["최소", "최대", "평균"]:
+        pt[c] = pt[c].map(won)
+    st.markdown("**가격** (0원은 무응답으로 제외)")
+    st.dataframe(pt, hide_index=True, width="stretch")
     if ev["unknown_decisions"]:
         st.warning("구매의사에서 산다/고민/안산다로 분류 못 한 응답: " + ", ".join(ev["unknown_decisions"]))
 
