@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import io
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import numpy as np
 import pandas as pd
@@ -178,6 +178,23 @@ def comments_by_flavor(df: pd.DataFrame, stage: str) -> dict[int, list[str]]:
     return out
 
 
+def comment_words(df: pd.DataFrame, stage: str) -> dict[str, tuple[int, str]]:
+    """워드클라우드용: {코멘트: (등장 횟수, 가장 많이 달린 향미 이름)}.
+    '마른 나무'처럼 띄어쓰기가 있어도 코멘트 하나를 한 단어로 센다."""
+    counts: Counter = Counter()
+    flavor_of: dict[str, Counter] = defaultdict(Counter)
+    for num, texts in comments_by_flavor(df, stage).items():
+        for t in texts:
+            t = re.sub(r"\s+", " ", t).strip()
+            counts[t] += 1
+            flavor_of[t][num] += 1
+    out = {}
+    for t, n in counts.items():
+        num = flavor_of[t].most_common(1)[0][0]
+        out[t] = (n, FLAVORS[num - 1] if 1 <= num <= len(FLAVORS) else "")
+    return out
+
+
 def comments_table(sheets: dict[str, pd.DataFrame]) -> pd.DataFrame:
     rows = []
     per_stage = {s: comments_by_flavor(sheets[s], s) for s in STAGES if s in sheets}
@@ -259,6 +276,7 @@ def evaluation_summary(df: pd.DataFrame) -> dict:
     )
     return {
         "scores": scores,
+        "total": float(scores.sum()),   # 항목별 평균의 합 (한 항목을 비운 응답자 때문에 총점이 깎이지 않게)
         "purchase_ratio": purchase_ratio,
         "purchase_n": int(len(valid)),
         "decision_dist": dist,
@@ -281,6 +299,7 @@ def run_all(sheets: dict[str, pd.DataFrame], zero_is_blank: bool = False) -> dic
                 "taste": taste_profile(df, s, zero_is_blank),
                 "extra": extra_metric(df, s, zero_is_blank),
                 "negatives": negative_details(df, s),
+                "words": comment_words(df, s),
             }
         if f"{s}_sum" in sheets:
             res["intensity"][s] = intensity_sums(sheets[f"{s}_sum"])
@@ -298,7 +317,8 @@ def results_to_excel(res: dict) -> bytes:
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         if "eval" in res:
             ev = res["eval"]
-            ev["scores"].rename("평균").to_frame().to_excel(xw, sheet_name="종합점수")
+            pd.concat([ev["scores"], pd.Series({"총점": ev["total"]})]).rename("평균").to_frame() \
+                .to_excel(xw, sheet_name="종합점수")
             ev["decision_dist"].rename("인원").to_frame().to_excel(xw, sheet_name="구매의사")
             ev["price_table"].to_excel(xw, sheet_name="가격", index=False)
         if "intensity_df" in res:

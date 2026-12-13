@@ -1,4 +1,6 @@
 """테이스팅 설문 분석 대시보드 — 파일을 올리면 결과가 한 페이지에 모두 나온다."""
+import glob
+import os
 import re
 
 import pandas as pd
@@ -16,6 +18,40 @@ STAGE_COLORS = {"nose": "#C9A227", "palate": "#B5532F", "finish": "#5B3A29"}
 def analyze(files: tuple, zero_is_blank: bool):
     sheets, notes = A.load_workbook(list(files))
     return A.run_all(sheets, zero_is_blank), notes, sorted(sheets)
+
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",   # Streamlit Cloud (packages.txt: fonts-nanum)
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "C:/Windows/Fonts/malgunbd.ttf", "C:/Windows/Fonts/malgun.ttf",  # 윈도우에서 직접 실행할 때
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",                     # 맥에서 직접 실행할 때
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+]
+
+
+def korean_font() -> str | None:
+    for f in FONT_CANDIDATES:
+        if os.path.exists(f):
+            return f
+    hits = glob.glob("/usr/share/fonts/**/*[Nn]anum*.ttf", recursive=True)
+    return hits[0] if hits else None
+
+
+# 워드클라우드 글자색: 흰 배경에서 잘 보이게 노란색만 진하게
+WORD_COLORS = A.FLAVOR_COLORS | {"citrus": "#E0A800"}
+
+
+@st.cache_data(show_spinner=False)
+def wordcloud_image(words: tuple, font: str):
+    from wordcloud import WordCloud
+    freq = {w: n for w, (n, _) in words}
+    color = {w: WORD_COLORS.get(f, "#555555") for w, (_, f) in words}
+    wc = WordCloud(font_path=font, width=700, height=450, background_color="white",
+                   prefer_horizontal=1.0, min_font_size=12, max_font_size=110,
+                   relative_scaling=0.5, margin=6, random_state=1)
+    wc.generate_from_frequencies(freq)
+    wc.recolor(color_func=lambda word, **_: color.get(word, "#555555"))
+    return wc.to_image()
 
 
 def won(v) -> str:
@@ -82,9 +118,10 @@ if "eval" in res:
     st.subheader("종합평가")
     st.caption(f"응답자 {ev['respondents']}명")
     sc = ev["scores"]
-    cols = st.columns(len(sc) + 1)
+    cols = st.columns(len(sc) + 2)
     for c, (k, v) in zip(cols, sc.items()):
         c.metric(str(k).replace("_score", "").replace("_", " "), f"{v:.1f}")
+    cols[-2].metric("총점", f"{ev['total']:.1f}", help="항목별 평균 점수의 합")
     cols[-1].metric("구매의사 점수", f"{ev['purchase_ratio']:.1f}%",
                     help="산다=1, 고민=0.7, 안산다=0 으로 계산한 평균")
 
@@ -138,29 +175,30 @@ taste_stages = {s: r for s, r in stages.items() if r["taste"] is not None}
 if taste_stages:
     st.divider()
     st.subheader("맛 프로필")
-    left, right = st.columns([1.3, 1])
-    with left:
-        fig = go.Figure()
-        for s, r in taste_stages.items():
+    cols = st.columns(len(taste_stages))
+    for c, (s, r) in zip(cols, taste_stages.items()):
+        with c:
             t = r["taste"]
-            labels = [f"{ko}" for ko in A.TASTE_KO[: len(t)]]
-            fig.add_scatterpolar(r=list(t.values) + [t.values[0]], theta=labels + [labels[0]],
-                                 fill="toself", name=A.STAGES[s]["label"], opacity=0.55,
-                                 line_color=STAGE_COLORS[s])
-        fig.update_layout(polar=dict(radialaxis=dict(range=[0, 5], dtick=1, angle=90, tickfont_size=10),
-                                     angularaxis=dict(rotation=90, direction="clockwise")))
-        show(fig, 460, margin=dict(l=60, r=60, t=50, b=40))
-        st.caption("평균 점수 (0~5)")
-    with right:
-        for s, r in stages.items():
+            labels = A.TASTE_KO[: len(t)]
+            fig = go.Figure(go.Scatterpolar(
+                r=list(t.values) + [t.values[0]], theta=labels + [labels[0]],
+                fill="toself", opacity=0.7, line_color=STAGE_COLORS[s], fillcolor=STAGE_COLORS[s],
+                text=[f"{v:.2f}" for v in t.values] + [f"{t.values[0]:.2f}"],
+                mode="lines+markers", hovertemplate="%{theta}: %{text}<extra></extra>",
+            ))
+            fig.update_layout(title=A.STAGES[s]["label"], showlegend=False,
+                              polar=dict(radialaxis=dict(range=[0, 5], dtick=1, angle=90, tickfont_size=10),
+                                         angularaxis=dict(rotation=90, direction="clockwise")))
+            show(fig, 420, margin=dict(l=60, r=60, t=60, b=40))
             if r["extra"]:
                 label, mean, n = r["extra"]
-                st.metric(f"{A.STAGES[s]['label']} · {label}", f"{mean:.2f}", help=f"응답 {n}개 평균")
+                st.metric(label, f"{mean:.2f}", help=f"응답 {n}개 평균")
+    with st.expander("맛 프로필 숫자로 보기"):
         tdf = pd.DataFrame({A.STAGES[s]["label"]: r["taste"].values for s, r in taste_stages.items()},
                            index=A.TASTE_KO[:7]).round(2)
         st.dataframe(tdf, width="stretch")
-        if not zero_is_blank:
-            st.caption("0도 점수로 넣어 평균을 냈어요. 0이 '안 적음'이면 사이드바 토글을 켜세요.")
+    if not zero_is_blank:
+        st.caption("평균 점수(0~5). 0도 점수로 넣어 평균을 냈어요. 0이 '안 적음'이면 사이드바 토글을 켜세요.")
 
 # ─────────────────────────── 4. 향미 선호도 ───────────────────────────
 if stages:
@@ -204,6 +242,20 @@ if stages:
 # ─────────────────────────── 5. 코멘트 ───────────────────────────
 st.divider()
 st.subheader("코멘트")
+word_stages = {s: r["words"] for s, r in stages.items() if r["words"]}
+if word_stages:
+    font = korean_font()
+    if font is None:
+        st.info("한글 폰트를 찾지 못해 워드클라우드를 건너뛰었어요. 저장소에 packages.txt(fonts-nanum)가 있는지 확인해 주세요.")
+    else:
+        st.caption("코멘트가 많이 나올수록 크게, 색은 그 코멘트가 달린 향미 계열이에요. "
+                   "🟢 허브·플로럴 🔴 과일·단맛·베리 🟡 시트러스 🟤 유제품·곡물·세이버리 ⚫ 스파이스·피트·우디·케미컬")
+        cols = st.columns(len(word_stages))
+        for c, (s, words) in zip(cols, word_stages.items()):
+            with c:
+                st.markdown(f"**{A.STAGES[s]['label']}**")
+                st.image(wordcloud_image(tuple(sorted(words.items())), font), width="stretch")
+        st.write("")
 neg = [r["negatives"] for r in stages.values() if len(r["negatives"])]
 if neg:
     st.markdown("**낮은 점수(1~2점)를 준 향미와 그 향미에 남긴 코멘트**")

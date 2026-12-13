@@ -5,7 +5,9 @@
 ## 파일
 - `app.py` — 화면 (업로드 → 대시보드)
 - `analysis.py` — 분석 로직. 엑셀 열 위치가 바뀌면 위쪽 **시트 구조 설정**만 고치면 됨
-- `requirements.txt`, `.streamlit/config.toml`
+- `requirements.txt` — 파이썬 패키지
+- `packages.txt` — 서버에 설치할 한글 폰트 (워드클라우드용, 지우면 안 됨)
+- `.streamlit/config.toml` — 앱 설정
 
 ## 올리는 파일
 - 엑셀(.xlsx) 1개: 시트 `nose`, `nose_sum`, `palate`, `palate_sum`, `finish`, `finish_sum`, `종합평가`
