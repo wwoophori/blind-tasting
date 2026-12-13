@@ -42,9 +42,10 @@ TASTE_KO = ["단맛", "쓴맛", "짠맛", "신맛", "감칠맛", "매운맛", "�
 
 STAGES = {
     # pref: 선호도(B~P), comment: 향미 코멘트 열, taste: 7가지 맛 열 범위, extra: (열, 이름)
-    "nose":   dict(label="노즈",   pref=(1, 16), comment=31, taste=None,     extra=None),
-    "palate": dict(label="팔레트", pref=(1, 16), comment=39, taste=(31, 38), extra=(38, "바디감")),
-    "finish": dict(label="피니시", pref=(1, 16), comment=39, taste=(32, 39), extra=(31, "피니시 길이")),
+    # summary: 맛 요약 서술 열 (없으면 None)
+    "nose":   dict(label="노즈",   pref=(1, 16), comment=31, taste=None,     extra=None,             summary=None),
+    "palate": dict(label="팔레트", pref=(1, 16), comment=39, taste=(31, 38), extra=(38, "바디감"),      summary=40),
+    "finish": dict(label="피니시", pref=(1, 16), comment=39, taste=(32, 39), extra=(31, "피니시 길이"), summary=40),
 }
 INTENSITY_COLS = (16, 31)  # *_sum 시트의 Q~AE열 (향미 강도)
 
@@ -53,6 +54,20 @@ EVAL_SCORE_COLS = (1, 5)   # B~E: 노즈/팔레트/피니시/밸런스 점수
 EVAL_DECISION_COL = 8      # I: 구매의사
 EVAL_PRICE_COL = 9         # J: 구매희망가
 EVAL_LIMIT_COL = 10        # K: 가격리미트
+EVAL_TEXT_COLS = {"장점": 5, "단점": 6, "총평": 7}   # F, G, H
+# 주의: 시트 헤더가 한 칸씩 밀려 있어서 헤더 이름과 실제 내용이 다르다. 위치(내용) 기준으로 읽는다.
+EVAL_CASK_COL = 11         # L: 헤더는 '설문개선건의사항'이지만 실제로는 캐스크 추정
+EVAL_AGE_COL = 12          # M: 헤더는 '추정 캐스크 타입'이지만 실제로는 숙성 연수 추정
+EVAL_FEEDBACK_COL = 13     # N: 헤더는 '추정 숙성 년수'이지만 실제로는 설문 건의사항
+
+# 점수 만점 (기존 대본 기준)
+SCORE_MAX = {"nose": 30, "palate": 30, "finish": 30, "balance": 10}
+
+FLAVORS_KO = ["허브", "플로럴", "과일", "시트러스", "천연당류", "가공당류", "유제품", "베리",
+              "시리얼", "세이버리", "향신료", "그래시", "피트", "우디", "케미컬"]
+
+# 있으면 쓰는 시트: 단계별로 '느꼈다(1)/못 느꼈다(0)' 표시 (시트 이름 오타 plate_bool 포함)
+BOOL_SHEETS = {"nose": ["nose_bool"], "palate": ["palate_bool", "plate_bool"], "finish": ["finish_bool"]}
 
 SHEET_NAMES = ["nose", "nose_sum", "palate", "palate_sum", "finish", "finish_sum", EVAL_SHEET]
 
@@ -83,8 +98,9 @@ def load_workbook(files: list[tuple[str, bytes]]) -> tuple[dict[str, pd.DataFram
     for name, data in files:
         if name.lower().endswith((".xlsx", ".xlsm", ".xls")):
             book = pd.read_excel(io.BytesIO(data), sheet_name=None)
+            optional = {n for names in BOOL_SHEETS.values() for n in names}
             for s, df in book.items():
-                if s.strip() in SHEET_NAMES:
+                if s.strip() in SHEET_NAMES or s.strip() in optional:
                     sheets[s.strip()] = df
         elif name.lower().endswith(".csv"):
             s = sheet_for_filename(name)
@@ -355,3 +371,220 @@ def results_to_excel(res: dict) -> bytes:
             pd.concat(neg).to_excel(xw, sheet_name="부정응답", index=False)
         res["comments"].to_excel(xw, sheet_name="코멘트", index=False)
     return buf.getvalue()
+
+
+# ─────────────────────────── AI용 분석 결과(JSON) ───────────────────────────
+def _r(v, nd=2):
+    """JSON에 넣을 숫자 정리 (NaN → None, numpy → 파이썬 숫자)."""
+    if v is None:
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        f = round(float(v), nd)
+        return int(f) if f.is_integer() and nd == 0 else f
+    return v
+
+
+def _text(v) -> str | None:
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    t = str(v).strip()
+    return t or None
+
+
+def _col(df: pd.DataFrame, idx: int) -> pd.Series:
+    return df.iloc[:, idx] if df is not None and df.shape[1] > idx else pd.Series([None] * (0 if df is None else len(df)))
+
+
+def _bool_sheet(sheets: dict, stage: str) -> pd.DataFrame | None:
+    for name in BOOL_SHEETS.get(stage, []):
+        if name in sheets:
+            return sheets[name]
+    return None
+
+
+def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") -> dict:
+    """다른 AI가 대본 검수·인사이트 작성에 그대로 쓸 수 있는 분석 결과.
+    숫자는 모두 여기서 계산해 둔다 (AI가 직접 계산하지 않아도 되게)."""
+    ev_df = sheets.get(EVAL_SHEET)
+    n = int(len(ev_df)) if ev_df is not None else max((len(sheets[s]) for s in STAGES if s in sheets), default=0)
+    facts: dict = {
+        "meta": {
+            "whisky": whisky or None,
+            "respondents": n,
+            "respondent_id_rule": "응답자 번호 = 엑셀 행 순서(1부터)",
+            "rules": {
+                "preference": "향미 선호도는 1~5점. 4~5=긍정, 3=중립, 1~2=부정. 0은 무응답으로 제외.",
+                "intensity": "향미 강도 합계는 *_sum 시트의 강도 점수를 응답자 전체에 대해 더한 값.",
+                "taste": "맛 강도(0~5)·바디감·피니시 길이의 0은 '느끼지 못함 = 0점'으로 평균에 포함. pct = 평균/5×100.",
+                "scores": "점수 만점: 노즈 30, 팔레트 30, 피니시 30, 밸런스 10, 총점 100. pct = 평균/만점×100.",
+                "purchase_score": "구매의사 점수 = 산다 1, 고민 0.7, 안산다 0의 평균 × 100.",
+                "price": "구매희망가·가격 리미트의 0원은 무응답으로 제외.",
+                "stage_ratio_average": "종합 호불호 비율은 세 단계 비율의 단순 평균 (pooled는 전체 응답을 합친 비율).",
+            },
+        },
+    }
+
+    # ── 종합 평가
+    if "eval" in res:
+        ev = res["eval"]
+        sc = ev["scores"]
+        keys = ["nose", "palate", "finish", "balance"]
+        score_raw = _num(ev_df.iloc[:, EVAL_SCORE_COLS[0]:EVAL_SCORE_COLS[1]])
+        totals = score_raw.sum(axis=1, min_count=1)
+        people = ev["people"]
+        overall = {
+            "scores": {k: {"mean": _r(v), "max": SCORE_MAX[k], "pct": _r(v / SCORE_MAX[k] * 100),
+                           "min": _r(score_raw.iloc[:, i].min()), "max_given": _r(score_raw.iloc[:, i].max())}
+                       for i, (k, v) in enumerate(zip(keys, sc.values))},
+            "total": {"mean": _r(ev["total"]), "max": 100, "respondent_min": _r(totals.min()),
+                      "respondent_max": _r(totals.max())},
+            "total_by_decision": {d: _r(totals[people["구매의사"] == d].mean())
+                                  for d in ["산다", "고민", "안산다"] if (people["구매의사"] == d).any()},
+        }
+        facts["overall"] = overall
+        dm = ev["demand"]
+        lim = people["리미트"]
+        facts["purchase"] = {
+            "decision_counts": {k: int(v) for k, v in ev["decision_dist"].items()},
+            "purchase_score_pct": _r(ev["purchase_ratio"]),
+            "price_stats": [{k: _r(v, 0) if k in ("최소", "최대", "평균") else v for k, v in row.items()}
+                            for row in ev["price_table"].to_dict("records")],
+            "buyers_only_mean": {"희망가": _r(people.loc[people["구매의사"] == "산다", "희망가"].mean(), 0),
+                                 "리미트": _r(people.loc[people["구매의사"] == "산다", "리미트"].mean(), 0)},
+            "limit_at_or_above": {f"{p:,}원": int((lim >= p).sum()) for p in range(50000, 350001, 10000)},
+            "revenue_max_price": _r(dm["best_price"], 0) if dm else None,
+            "revenue_max_buyers_pct": _r(dm["best_pct"]) if dm else None,
+        }
+
+    # ── 단계별
+    stages = {}
+    pooled = []
+    for s, r in res["stages"].items():
+        df = sheets[s]
+        pref = r["pref"].copy()
+        pref.insert(1, "향미_ko", FLAVORS_KO[: len(pref)])
+        pooled.append(pref)
+        st: dict = {
+            "label": STAGES[s]["label"],
+            "preference_ratio_pct": {k: _r(v) for k, v in r["ratio"].items()},
+            "preference": [{k: _r(v) for k, v in row.items()} for row in pref.to_dict("records")],
+        }
+        if s in res["intensity"]:
+            inten = res["intensity"][s]
+            sum_df = sheets[f"{s}_sum"]
+            det = (_num(sum_df.iloc[:, INTENSITY_COLS[0]:INTENSITY_COLS[1]]) > 0).sum()
+            st["intensity"] = [{"향미": f, "향미_ko": FLAVORS_KO[i], "합계": _r(inten.iloc[i]),
+                                "강도를_적은_사람": int(det.iloc[i])}
+                               for i, f in enumerate(inten.index)]
+            st["intensity_total"] = _r(inten.sum())
+            st["flavors_picked_per_person"] = _r(float(det.sum()) / n if n else None)
+        bdf = _bool_sheet(sheets, s)
+        if bdf is not None:
+            flags = _num(bdf.iloc[:, 1:16]) > 0
+            st["felt_count"] = {FLAVORS_KO[i]: int(flags.iloc[:, i].sum()) for i in range(flags.shape[1])}
+        if r["taste"] is not None:
+            st["taste"] = {ko: {"mean": _r(v), "pct": _r(v / 5 * 100)}
+                           for ko, v in zip(TASTE_KO, r["taste"].values)}
+        if r["extra"]:
+            label, mean, cnt = r["extra"]
+            col = STAGES[s]["extra"][0]
+            dist = _num(df.iloc[:, [col]]).iloc[:, 0].value_counts().sort_index()
+            st["extra"] = {"name": label, "mean": _r(mean), "pct": _r(mean / 5 * 100), "n": cnt,
+                           "distribution": {str(int(k)): int(v) for k, v in dist.items()}}
+        comments = defaultdict(list)
+        for idx, cell in enumerate(_col(df, STAGES[s]["comment"])):
+            for k, t in parse_comment_cell(cell):
+                comments[FLAVORS_KO[k - 1] if 1 <= k <= 15 else str(k)].append({"응답자": idx + 1, "코멘트": t})
+        st["comments_by_flavor"] = dict(comments)
+        stages[s] = st
+    facts["stages"] = stages
+
+    if stages:
+        ratios = [st["preference_ratio_pct"] for st in stages.values()]
+        allp = pd.concat(pooled)
+        tot = allp[["긍정(4~5)", "중립(3)", "부정(1~2)"]].sum()
+        facts["preference_overall"] = {
+            "stage_average_pct": {k: _r(np.mean([r[k] for r in ratios])) for k in ["긍정(4~5)", "중립(3)", "부정(1~2)"]},
+            "pooled_pct": {k: _r(v / tot.sum() * 100) for k, v in tot.items()},
+        }
+        # 향미별 세 단계 합산 선호도
+        raw = []
+        for s in stages:
+            a, b = STAGES[s]["pref"]
+            d = _num(sheets[s].iloc[:, a:b])
+            raw.append(d[(d >= 1) & (d <= 5)].set_axis(FLAVORS_KO[: d.shape[1]], axis=1))
+        allraw = pd.concat(raw)
+        facts["flavor_preference_all_stages"] = sorted(
+            [{"향미_ko": f, "응답": int(allraw[f].notna().sum()), "평균": _r(allraw[f].mean()),
+              "긍정": int((allraw[f] > 3).sum()), "부정": int((allraw[f] < 3).sum())}
+             for f in allraw.columns if allraw[f].notna().any()],
+            key=lambda x: -x["평균"])
+        if "intensity_df" in res:
+            facts["intensity_all_stages"] = {FLAVORS_KO[FLAVORS.index(f)]: _r(v)
+                                             for f, v in res["intensity_df"].sum(axis=1).sort_values(ascending=False).items()}
+
+    # ── 응답자별 원자료 (누가 무엇을 썼는지 근거로 쓰기 위해)
+    rows = []
+    for i in range(n):
+        row: dict = {"응답자": i + 1}
+        if ev_df is not None:
+            p = res["eval"]["people"].iloc[i]
+            row.update({"구매의사": p["구매의사"], "구매희망가": _r(p["희망가"], 0), "가격리미트": _r(p["리미트"], 0)})
+            row["점수"] = {k: _r(v) for k, v in zip(["nose", "palate", "finish", "balance"],
+                                                   _num(ev_df.iloc[[i], EVAL_SCORE_COLS[0]:EVAL_SCORE_COLS[1]]).iloc[0])}
+            for name, col in EVAL_TEXT_COLS.items():
+                row[name] = _text(_col(ev_df, col).iloc[i])
+            row["캐스크_추정"] = _text(_col(ev_df, EVAL_CASK_COL).iloc[i])
+            row["숙성연수_추정"] = _text(_col(ev_df, EVAL_AGE_COL).iloc[i])
+        for s in STAGES:
+            if s in sheets and i < len(sheets[s]):
+                df = sheets[s]
+                row[f"{STAGES[s]['label']}_코멘트"] = [
+                    f"{FLAVORS_KO[k - 1] if 1 <= k <= 15 else k}: {t}"
+                    for k, t in parse_comment_cell(_col(df, STAGES[s]["comment"]).iloc[i])]
+                if STAGES[s]["summary"] is not None:
+                    row[f"{STAGES[s]['label']}_요약"] = _text(_col(df, STAGES[s]["summary"]).iloc[i])
+        rows.append(row)
+    facts["respondents"] = rows
+
+    # ── 블라인드 추정 (캐스크 / 숙성 연수)
+    if ev_df is not None and ev_df.shape[1] > EVAL_AGE_COL:
+        cask = _col(ev_df, EVAL_CASK_COL).astype(str)
+        sherry = cask.str.contains("셰리|쉐리|sherry|px|PX|올로로소|피노", case=False, regex=True)
+        bourbon = cask.str.contains("버번|bourbon", case=False, regex=True)
+        ages = pd.to_numeric(_col(ev_df, EVAL_AGE_COL).astype(str).str.extract(r"(\d+)")[0], errors="coerce")
+        facts["blind_guess"] = {
+            "cask_mentions": {"셰리_언급": int(sherry.sum()), "버번만": int((bourbon & ~sherry).sum()),
+                              "응답": int(cask.replace("nan", np.nan).notna().sum())},
+            "age_guess": {"응답": int(ages.notna().sum()), "평균": _r(ages.mean(), 1), "중앙값": _r(ages.median(), 1),
+                          "최빈": [int(v) for v in ages.mode().tolist()],
+                          "분포": {str(int(k)): int(v) for k, v in ages.value_counts().sort_index().items()}},
+        }
+
+    # ── 향미를 평가한 사람의 구매의사 분포 (호불호가 구매에 미친 영향 참고용)
+    if ev_df is not None and stages:
+        dec = res["eval"]["people"]["구매의사"]
+        by = {}
+        for fi, f in enumerate(FLAVORS_KO):
+            rated = np.zeros(n, dtype=bool)
+            for s in stages:
+                a, _ = STAGES[s]["pref"]
+                v = _num(sheets[s].iloc[:, [a + fi]]).iloc[:, 0]
+                rated |= ((v >= 1) & (v <= 5)).fillna(False).to_numpy()
+            if rated.any():
+                by[f] = {"평가한_사람": int(rated.sum()), **{d: int(((dec == d).to_numpy() & rated).sum())
+                                                         for d in ["산다", "고민", "안산다"]}}
+        facts["flavor_raters_by_decision"] = by
+    return facts
+
+
+def facts_to_json(facts: dict) -> str:
+    import json
+    return json.dumps(facts, ensure_ascii=False, indent=2, default=lambda o: _r(o) if not isinstance(o, str) else o)

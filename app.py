@@ -1,167 +1,64 @@
 """테이스팅 설문 분석 대시보드 — 파일을 올리면 결과가 한 페이지에 모두 나온다."""
-import glob
 import hashlib
 import importlib
-import os
 import re
 from pathlib import Path
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
 import analysis as A
+import charts as C
+import llm as L
+import review as R
 
 st.set_page_config(page_title="테이스팅 리포트", page_icon="🥃", layout="wide")
 
-STAGE_COLORS = {"nose": "#C9A227", "palate": "#B5532F", "finish": "#5B3A29"}
+
+def _load_latest_modules() -> str:
+    """바뀐 로컬 모듈(analysis/charts/llm/review)을 다시 불러온다.
+    Streamlit은 app.py만 새로 읽고, 한 번 불러온 다른 .py 파일은 서버가 재시작될 때까지 예전 것을 쓰기 때문."""
+    hashes = []
+    for m in (A, C, L, R):   # analysis를 먼저 (charts·review가 쓰므로)
+        current = hashlib.md5(Path(m.__file__).read_bytes()).hexdigest()
+        if getattr(m, "_loaded_hash", None) != current:
+            importlib.reload(m)
+            m._loaded_hash = current
+        hashes.append(current)
+    return "".join(hashes)
 
 
-def _load_latest_analysis() -> str:
-    """analysis.py가 바뀌었으면 다시 불러온다.
-    Streamlit은 app.py만 새로 읽고, 한 번 불러온 analysis.py는 서버가 재시작될 때까지 예전 것을 쓰기 때문."""
-    current = hashlib.md5(Path(A.__file__).read_bytes()).hexdigest()
-    if getattr(A, "SOURCE_HASH", None) != current:
-        importlib.reload(A)
-    return current
-
-
-# 분석 코드가 바뀌면 이 값도 바뀌어서, 예전 코드로 만든 캐시 결과를 다시 쓰지 않는다
-ANALYSIS_VERSION = _load_latest_analysis()
+# 코드가 바뀌면 이 값도 바뀌어서, 예전 코드로 만든 캐시 결과를 다시 쓰지 않는다
+ANALYSIS_VERSION = _load_latest_modules()
 
 
 @st.cache_data(show_spinner="분석 중…")
 def analyze(files: tuple, zero_is_blank: bool, version: str):
     sheets, notes = A.load_workbook(list(files))
-    return A.run_all(sheets, zero_is_blank), notes, sorted(sheets)
-
-
-FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",   # Streamlit Cloud (packages.txt: fonts-nanum)
-    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-    "C:/Windows/Fonts/malgunbd.ttf", "C:/Windows/Fonts/malgun.ttf",  # 윈도우에서 직접 실행할 때
-    "/System/Library/Fonts/AppleSDGothicNeo.ttc",                     # 맥에서 직접 실행할 때
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-]
-
-
-def korean_font() -> str | None:
-    for f in FONT_CANDIDATES:
-        if os.path.exists(f):
-            return f
-    hits = glob.glob("/usr/share/fonts/**/*[Nn]anum*.ttf", recursive=True)
-    return hits[0] if hits else None
-
-
-# 워드클라우드 글자색: 흰 배경에서 잘 보이게 노란색만 진하게
-WORD_COLORS = A.FLAVOR_COLORS | {"citrus": "#E0A800"}
+    return A.run_all(sheets, zero_is_blank), notes, sorted(sheets), sheets
 
 
 @st.cache_data(show_spinner=False)
-def wordcloud_image(words: tuple, font: str):
-    from wordcloud import WordCloud
-    freq = {w: n for w, (n, _) in words}
-    color = {w: WORD_COLORS.get(f, "#555555") for w, (_, f) in words}
-    wc = WordCloud(font_path=font, width=700, height=450, background_color="white",
-                   prefer_horizontal=1.0, min_font_size=12, max_font_size=110,
-                   relative_scaling=0.5, margin=6, random_state=1)
-    wc.generate_from_frequencies(freq)
-    wc.recolor(color_func=lambda word, **_: color.get(word, "#555555"))
-    return wc.to_image()
+def wordcloud_image(words: tuple, font: str, version: str):
+    return C.wordcloud_image(words, font)
 
 
-DECISION_COLORS = {"산다": "#00BF63", "고민": "#F5C518", "안산다": "#FF3131", "기타/무응답": "#B0B0B0"}
-PERSON_SVG = (
-    '<svg viewBox="-1 0 26 48" width="{w}" height="{h}" fill="{c}" aria-hidden="true">'
-    '<circle cx="12" cy="6" r="5.5"/>'
-    '<path d="M5 13h14a3 3 0 0 1 3 3l2.2 11a1.6 1.6 0 0 1-3.1.7L18.5 19v26a2.5 2.5 0 0 1-5 0V31h-3v14'
-    'a2.5 2.5 0 0 1-5 0V19l-2.6 8.7a1.6 1.6 0 0 1-3.1-.7L2 16a3 3 0 0 1 3-3z"/></svg>'
-)
-
-
-def purchase_pictogram(dist: pd.Series) -> str:
-    """사람 아이콘 1개 = 응답자 1명. 산다/고민/안산다 묶음마다 위에 이름과 인원."""
-    total = int(dist.sum())
-    w = 42 if total <= 16 else 34 if total <= 24 else 26 if total <= 40 else 18   # 인원이 많으면 아이콘을 작게
-    h = round(w * 48 / 26)
-    groups = []
-    for label, n in dist.items():
-        n = int(n)
-        if n == 0:
-            continue
-        color = DECISION_COLORS.get(label, "#B0B0B0")
-        icons = "".join(PERSON_SVG.format(w=w, h=h, c=color) for _ in range(n))
-        groups.append(
-            f'<div style="flex:{n} 1 0;min-width:{max(2, min(n, 3)) * (w + 4)}px;text-align:center">'
-            f'<div style="font-size:1.5rem;font-weight:700;line-height:1.2">{label}</div>'
-            f'<div style="color:{color};font-weight:700;margin-bottom:8px">'
-            f'{n}명 <span style="color:#888;font-weight:400">({n / total * 100:.0f}%)</span></div>'
-            f'<div style="display:flex;flex-wrap:wrap;justify-content:center;gap:4px">{icons}</div></div>'
-        )
-    return (
-        f'<div style="font-family:inherit;margin:4px 0 20px">'
-        f'<div style="display:flex;flex-wrap:wrap;gap:28px;align-items:flex-end">{"".join(groups)}</div></div>'
-    )
-
-
-def price_charts(ev: dict):
-    """A: 응답자별 희망가 → 리미트 덤벨,  B: 가격별 구매 가능 비율 곡선."""
-    ppl = ev["people"].dropna(subset=["희망가", "리미트"], how="all").copy()
-    if ppl.empty:
-        return
-    order = {k: i for i, k in enumerate(DECISION_COLORS)}
-    ppl["_o"] = ppl["구매의사"].map(order)
-    ppl = ppl.sort_values(["_o", "리미트"], ascending=[True, False])
-    ppl["이름"] = "응답자 " + ppl["응답자"].astype(str)
-    xmax = float(ppl[["희망가", "리미트"]].max().max()) * 1.12
-
-    st.markdown("**얼마까지 낼 생각인가** · ● 구매희망가 → ■ 가격 리미트")
-    fig = go.Figure()
-    for _, r in ppl.iterrows():
-        xs = [v for v in (r["희망가"], r["리미트"]) if pd.notna(v)]
-        if len(xs) == 2:
-            fig.add_scatter(x=xs, y=[r["이름"]] * 2, mode="lines", opacity=0.45, showlegend=False,
-                            line=dict(color=DECISION_COLORS[r["구매의사"]], width=4), hoverinfo="skip")
-    for label, color in DECISION_COLORS.items():
-        g = ppl[ppl["구매의사"] == label]
-        if g.empty:
-            continue
-        for col, sym in [("희망가", "circle"), ("리미트", "square")]:
-            gg = g.dropna(subset=[col])
-            fig.add_scatter(x=gg[col], y=gg["이름"], mode="markers", name=f"{label} · {col}",
-                            marker=dict(color=color, size=12, symbol=sym),
-                            hovertemplate=f"%{{y}} · {label}<br>{col} %{{x:,.0f}}원<extra></extra>")
-    for col, pos in [("희망가", "top left"), ("리미트", "top right")]:
-        m = ppl[col].mean()
-        if pd.notna(m):
-            fig.add_vline(x=m, line_dash="dash", line_color="#888", line_width=1.5,
-                          annotation_text=f"{col} 평균 {m:,.0f}원", annotation_position=pos,
-                          annotation_font_color="#666")
-    fig.update_layout(yaxis=dict(autorange="reversed", categoryorder="array", categoryarray=list(ppl["이름"])),
-                      xaxis=dict(range=[0, xmax], tickformat=",", ticksuffix="원"),
-                      legend=dict(orientation="h", y=-0.08, yanchor="top"))
-    show(fig, 140 + 30 * len(ppl), margin=dict(l=10, r=10, t=40, b=60))
-
-    dm = ev["demand"]
-    if dm:
-        st.markdown("**이 가격이면 몇 %가 살 수 있나** · 가격 리미트가 그 가격 이상인 응답자 비율")
-        fig = go.Figure(go.Scatter(
-            x=dm["prices"], y=dm["pct"], line_shape="hv", fill="tozeroy",
-            line=dict(color="#257de0", width=3), fillcolor="rgba(37,125,224,0.12)",
-            hovertemplate="%{x:,.0f}원이면 %{y:.0f}%<extra></extra>"))
-        fig.add_scatter(x=[dm["best_price"]], y=[dm["best_pct"]], mode="markers+text",
-                        marker=dict(size=14, color="#257de0"), textposition="middle right",
-                        text=[f"  예상 매출 최대: {dm['best_price']:,.0f}원 ({dm['best_pct']:.0f}%)"],
-                        hoverinfo="skip")
-        fig.update_layout(showlegend=False, xaxis=dict(tickformat=",", ticksuffix="원"),
-                          yaxis=dict(range=[0, 105], ticksuffix="%"))
-        show(fig, 340, margin=dict(l=10, r=10, t=20, b=10))
-        st.caption(f"리미트 응답 {dm['n']}명 기준. '예상 매출 최대'는 가격 × 살 수 있는 비율이 가장 큰 지점이에요. "
-                   "응답자가 적으면 한 명 차이로 크게 움직이니 대략적인 범위로 보세요.")
+@st.cache_data(show_spinner=False)
+def visual_zip(files: tuple, whisky: str, version: str):
+    sheets, _ = A.load_workbook(list(files))
+    return C.build_visual_zip(A.run_all(sheets), whisky)
 
 
 def won(v) -> str:
     return "—" if pd.isna(v) else f"{v:,.0f}원"
+
+
+def _has_secrets() -> bool:
+    """secrets.toml이 아예 없으면 st.secrets 접근 자체가 오류라서 미리 확인."""
+    try:
+        return len(st.secrets) > 0
+    except Exception:
+        return False
 
 
 def show(fig, height=380, margin=None):
@@ -189,6 +86,13 @@ with st.sidebar:
     # 맛 강도·바디감·피니시 길이의 0은 bool 시트대로 '느끼지 못함 = 0점'으로 평균에 넣는다.
     zero_is_blank = False
 
+    st.divider()
+    st.header("📝 대본 (선택)")
+    script_file = st.file_uploader("대본 Word 파일 (.docx)", type=["docx"],
+                                   help="올리면 분석 결과와 대조해서 첨삭 대본과 촬영용 대본을 만들 수 있어요.")
+    style = st.text_area("촬영용 대본 스타일 요청 (선택)", placeholder="예: 진행자가 읽기 편한 구어체로, 문장은 짧게",
+                         height=80)
+
 if not uploads:
     st.title("🥃 테이스팅 리포트")
     st.info("왼쪽에서 설문 엑셀 파일을 올리면 분석 결과가 이 페이지에 한 번에 나와요.")
@@ -200,7 +104,7 @@ if not uploads:
 
 files = tuple((f.name, f.getvalue()) for f in uploads)
 try:
-    res, notes, found = analyze(files, zero_is_blank, ANALYSIS_VERSION)
+    res, notes, found, sheets = analyze(files, zero_is_blank, ANALYSIS_VERSION)
 except Exception as e:  # 파일 형식이 예상과 다를 때 화면에 원인을 보여줌
     st.error(f"파일을 분석하지 못했어요: {e}")
     st.stop()
@@ -211,11 +115,80 @@ for n in notes:
 
 with st.sidebar:
     st.divider()
-    st.download_button("📥 결과 전체를 엑셀로 받기", A.results_to_excel(res),
+    st.download_button("📥 결과 표 전체를 엑셀로 받기", A.results_to_excel(res),
                        file_name=f"{whisky or 'tasting'}_분석결과.xlsx", width="stretch")
     st.caption("읽은 시트: " + ", ".join(found))
 
 stages = res["stages"]
+base = whisky or "tasting"
+facts_json = A.facts_to_json(A.build_facts(res, sheets, whisky))
+
+# ─────────────────────────── 0. 산출물 ───────────────────────────
+with st.container(border=True):
+    st.subheader("📦 산출물 받기")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**① 분석 결과 JSON** · 다른 AI에 그대로 넣어 쓰는 용도")
+        st.download_button("📥 JSON 받기", facts_json.encode("utf-8"), file_name=f"{base}_분석결과.json",
+                           mime="application/json", width="stretch")
+    with c2:
+        st.markdown("**② 시각화 자료** · 영상용 1920×1080 PNG + 확대 가능한 HTML")
+        vkey = f"vis::{hash(files)}::{whisky}::{ANALYSIS_VERSION}"
+        if st.button("🖼️ 시각화 ZIP 만들기", width="stretch", key="make_vis"):
+            with st.spinner("그래프를 이미지로 바꾸는 중… (30초~1분)"):
+                st.session_state[vkey] = visual_zip(files, whisky, ANALYSIS_VERSION)
+        if vkey in st.session_state:
+            zbytes, vnotes = st.session_state[vkey]
+            for n in vnotes:
+                st.warning(n)
+            st.download_button("📥 시각화 ZIP 받기", zbytes, file_name=f"{base}_시각화.zip",
+                               mime="application/zip", width="stretch")
+
+    st.markdown("**③ 첨삭 대본 · ④ 촬영용 대본** · 대본을 분석 결과와 대조해서 AI가 고쳐요")
+    provider, model = L.provider_info(st.secrets if _has_secrets() else {})
+    if script_file is None:
+        st.caption("왼쪽 사이드바에서 대본(.docx)을 올리면 실행할 수 있어요.")
+    elif provider is None:
+        st.warning("AI 키가 없어요. Streamlit Cloud의 **App settings → Secrets**에 "
+                   "`ANTHROPIC_API_KEY = \"...\"` 또는 `GEMINI_API_KEY = \"...\"`를 넣어 주세요.")
+    else:
+        script_bytes = script_file.getvalue()
+        rkey = f"rev::{hash((files, script_bytes, style, whisky))}::{ANALYSIS_VERSION}"
+        if st.button(f"✍️ AI 검수 실행 ({'Claude' if provider == 'claude' else 'Gemini'} · {model})",
+                     type="primary", width="stretch", key="run_review"):
+            try:
+                with st.status("대본 검수 중… (2~4분)", expanded=True) as status:
+                    st.write("1/3 분석 결과와 대본을 대조하는 중…")
+                    rv = R.run_review(st.secrets, facts_json, script_bytes, whisky)
+                    st.write(f"2/3 첨삭 대본 만드는 중… (수정 {len(rv['edits'])}곳, 인사이트 {len(rv['insights'])}개)")
+                    reviewed, log = R.build_reviewed_docx(script_bytes, rv)
+                    st.write("3/3 촬영용 대본 쓰는 중…")
+                    final_md = R.run_final(st.secrets, script_bytes, rv, facts_json, style)
+                    final_docx = R.markdown_to_docx(final_md, f"{whisky} 촬영용 대본")
+                    st.session_state[rkey] = dict(review=rv, log=log, reviewed=reviewed, md=final_md, final=final_docx)
+                    status.update(label="검수 완료", state="complete", expanded=False)
+            except Exception as e:
+                st.error(f"AI 검수 중 문제가 생겼어요: {e}")
+        if rkey in st.session_state:
+            out = st.session_state[rkey]
+            stem = re.sub(r"\.docx$", "", script_file.name, flags=re.I)
+            d1, d2, d3 = st.columns(3)
+            d1.download_button("📥 ③ 첨삭 대본 (.docx)", out["reviewed"], file_name=f"{stem}_검수.docx", width="stretch")
+            d2.download_button("📥 ④ 촬영용 대본 (.docx)", out["final"], file_name=f"{stem}_촬영용.docx", width="stretch")
+            d3.download_button("📥 ④ 촬영용 대본 (.md)", out["md"].encode("utf-8"), file_name=f"{stem}_촬영용.md",
+                               width="stretch")
+            log = pd.DataFrame(out["log"])
+            if len(log):
+                counts = log["판정"].value_counts()
+                st.caption("수정 " + " · ".join(f"{k} {v}" for k, v in counts.items())
+                           + ". Word에서 변경 내용 추적과 메모로 확인하세요.")
+                with st.expander("수정 목록 보기"):
+                    st.dataframe(log, hide_index=True, width="stretch")
+                miss = log[log["반영"].isin(["못 찾음", "문단 메모"])]
+                if len(miss):
+                    st.caption(f"{len(miss)}곳은 원문을 정확히 찾지 못해 문단 메모로 넣었어요.")
+            with st.expander("촬영용 대본 미리보기"):
+                st.markdown(out["md"])
 
 # ─────────────────────────── 1. 종합평가 ───────────────────────────
 if "eval" in res:
@@ -231,9 +204,16 @@ if "eval" in res:
                     help="산다=1, 고민=0.7, 안산다=0 으로 계산한 평균")
 
     st.markdown(f"**구매의사** (응답 {int(ev['decision_dist'].sum())}명)")
-    st.markdown(purchase_pictogram(ev["decision_dist"]), unsafe_allow_html=True)
+    st.markdown(C.purchase_pictogram(ev["decision_dist"]), unsafe_allow_html=True)
 
-    price_charts(ev)
+    fig = C.price_dumbbell_fig(ev)
+    if fig is not None:
+        show(fig, 140 + 30 * fig._rows, margin=dict(l=10, r=10, t=70, b=40))
+    fig = C.demand_fig(ev)
+    if fig is not None:
+        show(fig, 360)
+        st.caption(f"리미트 응답 {ev['demand']['n']}명 기준. '예상 매출 최대'는 가격 × 살 수 있는 비율이 가장 큰 지점이에요. "
+                   "응답자가 적으면 한 명 차이로 크게 움직이니 대략적인 범위로 보세요.")
     with st.expander("가격 숫자로 보기"):
         pt = ev["price_table"].copy()
         for c in ["최소", "최대", "평균"]:
@@ -244,56 +224,35 @@ if "eval" in res:
         st.warning("구매의사에서 산다/고민/안산다로 분류 못 한 응답: " + ", ".join(ev["unknown_decisions"]))
 
 # ─────────────────────────── 2. 향미 강도 ───────────────────────────
-if "intensity_df" in res:
+fig = C.intensity_total_fig(res)
+if fig is not None:
     st.divider()
     st.subheader("향미 강도 합계")
-    idf = res["intensity_df"].reindex(A.FLAVOR_ORDER)
-    fig = go.Figure()
-    for s in idf.columns:
-        fig.add_bar(x=idf.index, y=idf[s], name=A.STAGES[s]["label"], marker_color=STAGE_COLORS[s])
-    total = idf.sum(axis=1)
-    fig.add_scatter(x=idf.index, y=total, mode="text", text=[f"{v:.0f}" for v in total],
-                    textposition="top center", showlegend=False, hoverinfo="skip")
-    fig.update_layout(barmode="stack", title="전체 (노즈 + 팔레트 + 피니시)",
-                      yaxis=dict(range=[0, total.max() * 1.15 if total.max() else 1]))
+    fig.update_layout(title="전체 (노즈 + 팔레트 + 피니시)")
     show(fig, 420)
-
-    cols = st.columns(len(idf.columns))
-    for c, s in zip(cols, idf.columns):
+    sfigs = C.intensity_stage_figs(res)
+    cols = st.columns(len(sfigs))
+    for c, (s, f) in zip(cols, sfigs.items()):
         with c:
-            v = idf[s]
-            fig = go.Figure(go.Bar(x=v.index, y=v.values, text=[f"{x:.0f}" for x in v.values],
-                                   textposition="outside",
-                                   marker_color=[A.FLAVOR_COLORS[f] for f in v.index]))
-            fig.update_layout(title=A.STAGES[s]["label"], xaxis_tickangle=-60,
-                              yaxis=dict(range=[0, v.max() * 1.2 if v.max() else 1]))
-            show(fig, 340)
+            f.update_layout(title=A.STAGES[s]["label"])
+            show(f, 340)
 
 # ─────────────────────────── 3. 맛 프로필 ───────────────────────────
-taste_stages = {s: r for s, r in stages.items() if r["taste"] is not None}
-if taste_stages:
+tfigs = C.taste_figs(res)
+if tfigs:
     st.divider()
     st.subheader("맛 프로필")
-    cols = st.columns(len(taste_stages))
-    for c, (s, r) in zip(cols, taste_stages.items()):
+    cols = st.columns(len(tfigs))
+    for c, (s, f) in zip(cols, tfigs.items()):
         with c:
-            t = r["taste"]
-            labels = A.TASTE_KO[: len(t)]
-            fig = go.Figure(go.Scatterpolar(
-                r=list(t.values) + [t.values[0]], theta=labels + [labels[0]],
-                fill="toself", opacity=0.7, line_color=STAGE_COLORS[s], fillcolor=STAGE_COLORS[s],
-                text=[f"{v:.2f}" for v in t.values] + [f"{t.values[0]:.2f}"],
-                mode="lines+markers", hovertemplate="%{theta}: %{text}<extra></extra>",
-            ))
-            fig.update_layout(title=A.STAGES[s]["label"], showlegend=False,
-                              polar=dict(radialaxis=dict(range=[0, 5], dtick=1, angle=90, tickfont_size=10),
-                                         angularaxis=dict(rotation=90, direction="clockwise")))
-            show(fig, 420, margin=dict(l=60, r=60, t=60, b=40))
+            f.update_layout(title=A.STAGES[s]["label"])
+            show(f, 420, margin=dict(l=60, r=60, t=60, b=40))
+            r = stages[s]
             if r["extra"]:
                 label, mean, n = r["extra"]
                 st.metric(label, f"{mean:.2f}", help=f"응답 {n}개 평균")
     with st.expander("맛 프로필 숫자로 보기"):
-        tdf = pd.DataFrame({A.STAGES[s]["label"]: r["taste"].values for s, r in taste_stages.items()},
+        tdf = pd.DataFrame({A.STAGES[s]["label"]: stages[s]["taste"].values for s in tfigs},
                            index=A.TASTE_KO[:7]).round(2)
         st.dataframe(tdf, width="stretch")
     st.caption("평균 점수(0~5). 0은 '느끼지 못함'으로 보고 0점으로 평균에 넣었어요.")
@@ -305,29 +264,11 @@ if stages:
     st.caption("1~5점 응답만 집계 (0은 무응답). 칸 안 숫자는 평균, 괄호는 응답 수예요. 응답 수가 적은 칸은 참고만 하세요.")
     left, right = st.columns([1.5, 1])
     with left:
-        mean = pd.DataFrame({A.STAGES[s]["label"]: r["pref"].set_index("향미")["평균"] for s, r in stages.items()})
-        cnt = pd.DataFrame({A.STAGES[s]["label"]: r["pref"].set_index("향미")["응답 수"] for s, r in stages.items()})
-        mean, cnt = mean.reindex(A.FLAVOR_ORDER), cnt.reindex(A.FLAVOR_ORDER)
-        text = [[("" if pd.isna(m) else f"{m:.1f} ({int(n)})") for m, n in zip(mr, nr)]
-                for mr, nr in zip(mean.values, cnt.values)]
-        fig = go.Figure(go.Heatmap(
-            z=mean.values, x=mean.columns, y=mean.index, text=text, texttemplate="%{text}",
-            colorscale="RdYlGn", zmin=1, zmax=5, xgap=2, ygap=2,
-            colorbar=dict(title="평균", tickvals=[1, 2, 3, 4, 5]),
-            hovertemplate="%{y} · %{x}<br>%{text}<extra></extra>",
-        ))
-        fig.update_layout(title="향미별 평균 점수", yaxis=dict(autorange="reversed"))
+        fig = C.preference_heatmap_fig(res)
+        fig.update_layout(title="향미별 평균 점수")
         show(fig, 560)
     with right:
-        fig = go.Figure()
-        labels = [A.STAGES[s]["label"] for s in stages]
-        for key, color in [("긍정(4~5)", "#2E7D32"), ("중립(3)", "#BDBDBD"), ("부정(1~2)", "#C62828")]:
-            vals = [stages[s]["ratio"][key] for s in stages]
-            fig.add_bar(y=labels, x=vals, name=key, orientation="h", marker_color=color,
-                        text=[f"{v:.0f}%" for v in vals], textposition="inside")
-        fig.update_layout(barmode="stack", title="긍정 / 중립 / 부정 비율",
-                          xaxis=dict(range=[0, 100], ticksuffix="%"), yaxis=dict(autorange="reversed"))
-        show(fig, 300)
+        show(C.preference_ratio_fig(res), 300)
         st.caption(" · ".join(f"{A.STAGES[s]['label']} {stages[s]['ratio']['전체 응답']}개"
                               for s in stages) + " 응답 기준")
 
@@ -342,7 +283,7 @@ st.divider()
 st.subheader("코멘트")
 word_stages = {s: r["words"] for s, r in stages.items() if r["words"]}
 if word_stages:
-    font = korean_font()
+    font = C.korean_font()
     if font is None:
         st.info("한글 폰트를 찾지 못해 워드클라우드를 건너뛰었어요. 저장소에 packages.txt(fonts-nanum)가 있는지 확인해 주세요.")
     else:
@@ -352,7 +293,7 @@ if word_stages:
         for c, (s, words) in zip(cols, word_stages.items()):
             with c:
                 st.markdown(f"**{A.STAGES[s]['label']}**")
-                st.image(wordcloud_image(tuple(sorted(words.items())), font), width="stretch")
+                st.image(wordcloud_image(tuple(sorted(words.items())), font, ANALYSIS_VERSION), width="stretch")
         st.write("")
 neg = [r["negatives"] for r in stages.values() if len(r["negatives"])]
 if neg:
