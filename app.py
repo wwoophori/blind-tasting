@@ -1,7 +1,10 @@
 """테이스팅 설문 분석 대시보드 — 파일을 올리면 결과가 한 페이지에 모두 나온다."""
 import glob
+import hashlib
+import importlib
 import os
 import re
+from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -14,8 +17,21 @@ st.set_page_config(page_title="테이스팅 리포트", page_icon="🥃", layout
 STAGE_COLORS = {"nose": "#C9A227", "palate": "#B5532F", "finish": "#5B3A29"}
 
 
+def _load_latest_analysis() -> str:
+    """analysis.py가 바뀌었으면 다시 불러온다.
+    Streamlit은 app.py만 새로 읽고, 한 번 불러온 analysis.py는 서버가 재시작될 때까지 예전 것을 쓰기 때문."""
+    current = hashlib.md5(Path(A.__file__).read_bytes()).hexdigest()
+    if getattr(A, "SOURCE_HASH", None) != current:
+        importlib.reload(A)
+    return current
+
+
+# 분석 코드가 바뀌면 이 값도 바뀌어서, 예전 코드로 만든 캐시 결과를 다시 쓰지 않는다
+ANALYSIS_VERSION = _load_latest_analysis()
+
+
 @st.cache_data(show_spinner="분석 중…")
-def analyze(files: tuple, zero_is_blank: bool):
+def analyze(files: tuple, zero_is_blank: bool, version: str):
     sheets, notes = A.load_workbook(list(files))
     return A.run_all(sheets, zero_is_blank), notes, sorted(sheets)
 
@@ -185,7 +201,7 @@ if not uploads:
 
 files = tuple((f.name, f.getvalue()) for f in uploads)
 try:
-    res, notes, found = analyze(files, zero_is_blank)
+    res, notes, found = analyze(files, zero_is_blank, ANALYSIS_VERSION)
 except Exception as e:  # 파일 형식이 예상과 다를 때 화면에 원인을 보여줌
     st.error(f"파일을 분석하지 못했어요: {e}")
     st.stop()

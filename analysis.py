@@ -5,12 +5,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import re
+from pathlib import Path
 from collections import Counter, defaultdict
 
 import numpy as np
 import pandas as pd
+
+# 이 파일 내용의 지문. app.py가 파일이 바뀐 걸 알아채고 다시 불러오는 데 쓴다.
+SOURCE_HASH = hashlib.md5(Path(__file__).read_bytes()).hexdigest()
 
 # ─────────────────────────── 시트 구조 설정 ───────────────────────────
 FLAVORS = [
