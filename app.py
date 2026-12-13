@@ -156,27 +156,36 @@ with st.container(border=True):
         rkey = f"rev::{hash((files, script_bytes, style, whisky))}::{ANALYSIS_VERSION}"
         if st.button(f"✍️ AI 검수 실행 ({'Claude' if provider == 'claude' else 'Gemini'} · {model})",
                      type="primary", width="stretch", key="run_review"):
+            step = "1/3 분석 결과와 대본 대조"
             try:
-                with st.status("대본 검수 중… (2~4분)", expanded=True) as status:
+                with st.status("대본 검수 중… (3~6분)", expanded=True) as status:
                     st.write("1/3 분석 결과와 대본을 대조하는 중…")
                     rv = R.run_review(st.secrets, facts_json, script_bytes, whisky)
+                    step = "2/3 첨삭 대본 만들기"
                     st.write(f"2/3 첨삭 대본 만드는 중… (수정 {len(rv['edits'])}곳, 인사이트 {len(rv['insights'])}개)")
                     reviewed, log = R.build_reviewed_docx(script_bytes, rv)
+                    # 촬영용 대본에서 문제가 생겨도 첨삭 대본은 받을 수 있게 먼저 저장
+                    st.session_state[rkey] = dict(review=rv, log=log, reviewed=reviewed, md=None, final=None)
+                    step = "3/3 촬영용 대본 쓰기"
                     st.write("3/3 촬영용 대본 쓰는 중…")
                     final_md = R.run_final(st.secrets, script_bytes, rv, facts_json, style)
-                    final_docx = R.markdown_to_docx(final_md, f"{whisky} 촬영용 대본")
-                    st.session_state[rkey] = dict(review=rv, log=log, reviewed=reviewed, md=final_md, final=final_docx)
+                    st.session_state[rkey].update(md=final_md,
+                                                  final=R.markdown_to_docx(final_md, f"{whisky} 촬영용 대본"))
                     status.update(label="검수 완료", state="complete", expanded=False)
             except Exception as e:
-                st.error(f"AI 검수 중 문제가 생겼어요: {e}")
+                st.error(f"AI 검수 중 문제가 생겼어요 ({step} 단계): {e}")
         if rkey in st.session_state:
             out = st.session_state[rkey]
             stem = re.sub(r"\.docx$", "", script_file.name, flags=re.I)
             d1, d2, d3 = st.columns(3)
             d1.download_button("📥 ③ 첨삭 대본 (.docx)", out["reviewed"], file_name=f"{stem}_검수.docx", width="stretch")
-            d2.download_button("📥 ④ 촬영용 대본 (.docx)", out["final"], file_name=f"{stem}_촬영용.docx", width="stretch")
-            d3.download_button("📥 ④ 촬영용 대본 (.md)", out["md"].encode("utf-8"), file_name=f"{stem}_촬영용.md",
-                               width="stretch")
+            if out["final"] is not None:
+                d2.download_button("📥 ④ 촬영용 대본 (.docx)", out["final"], file_name=f"{stem}_촬영용.docx",
+                                   width="stretch")
+                d3.download_button("📥 ④ 촬영용 대본 (.md)", out["md"].encode("utf-8"), file_name=f"{stem}_촬영용.md",
+                                   width="stretch")
+            else:
+                d2.caption("촬영용 대본은 아직 없어요. 다시 실행해 주세요.")
             log = pd.DataFrame(out["log"])
             if len(log):
                 counts = log["판정"].value_counts()
@@ -187,8 +196,9 @@ with st.container(border=True):
                 miss = log[log["반영"].isin(["못 찾음", "문단 메모"])]
                 if len(miss):
                     st.caption(f"{len(miss)}곳은 원문을 정확히 찾지 못해 문단 메모로 넣었어요.")
-            with st.expander("촬영용 대본 미리보기"):
-                st.markdown(out["md"])
+            if out["md"]:
+                with st.expander("촬영용 대본 미리보기"):
+                    st.markdown(out["md"])
 
 # ─────────────────────────── 1. 종합평가 ───────────────────────────
 if "eval" in res:

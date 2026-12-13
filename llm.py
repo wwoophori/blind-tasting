@@ -36,7 +36,12 @@ def provider_info(secrets) -> tuple[str | None, str | None]:
     return p, model
 
 
-def call(secrets, system: str, user: str, json_mode: bool = False, max_tokens: int = 16000) -> str:
+# 넉넉하게: Sonnet 5.5는 답하기 전에 '생각'(끌 수 없음)을 하고, 그 분량도 이 한도에 포함된다.
+# 한국어 대본 전체를 다시 쓰는 단계도 있어서 16K로는 끊겼음. (Sonnet 5.5 최대 출력 128K)
+MAX_TOKENS = 64000
+
+
+def call(secrets, system: str, user: str, json_mode: bool = False, max_tokens: int = MAX_TOKENS) -> str:
     provider, model = provider_info(secrets)
     if provider is None:
         raise RuntimeError("AI 키가 없어요. Streamlit Secrets에 ANTHROPIC_API_KEY 또는 GEMINI_API_KEY를 넣어 주세요.")
@@ -48,7 +53,7 @@ def call(secrets, system: str, user: str, json_mode: bool = False, max_tokens: i
             msg = stream.get_final_message()
         text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         if msg.stop_reason == "max_tokens":
-            raise RuntimeError("AI 답이 너무 길어서 중간에 끊겼어요. 대본이 아주 길면 나눠서 올려 주세요.")
+            raise RuntimeError(f"AI 답이 최대 길이({max_tokens:,} 토큰)를 넘어서 중간에 끊겼어요.")
         return text
     from google import genai
     from google.genai import types
