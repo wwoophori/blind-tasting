@@ -185,10 +185,9 @@ with st.sidebar:
         default_name = re.sub(r"(_?(nose|palate|finish)(_sum)?|_?종합평가)?\.(xlsx|xlsm|csv)$", "",
                               uploads[0].name, flags=re.I)
     whisky = st.text_input("위스키 이름", value=default_name)
-    zero_is_blank = st.toggle(
-        "맛·바디감·길이에서 0을 무응답으로 보기", value=False,
-        help="선호도는 항상 0을 무응답으로 빼요. 맛 프로필·바디감·피니시 길이에서도 0이 '안 적음'이라면 켜세요.",
-    )
+    # 0 처리 기준: 선호도(1~5점)의 0은 무응답으로 빼고,
+    # 맛 강도·바디감·피니시 길이의 0은 bool 시트대로 '느끼지 못함 = 0점'으로 평균에 넣는다.
+    zero_is_blank = False
 
 if not uploads:
     st.title("🥃 테이스팅 리포트")
@@ -297,8 +296,7 @@ if taste_stages:
         tdf = pd.DataFrame({A.STAGES[s]["label"]: r["taste"].values for s, r in taste_stages.items()},
                            index=A.TASTE_KO[:7]).round(2)
         st.dataframe(tdf, width="stretch")
-    if not zero_is_blank:
-        st.caption("평균 점수(0~5). 0도 점수로 넣어 평균을 냈어요. 0이 '안 적음'이면 사이드바 토글을 켜세요.")
+    st.caption("평균 점수(0~5). 0은 '느끼지 못함'으로 보고 0점으로 평균에 넣었어요.")
 
 # ─────────────────────────── 4. 향미 선호도 ───────────────────────────
 if stages:
