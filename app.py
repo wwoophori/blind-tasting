@@ -88,6 +88,62 @@ def purchase_pictogram(dist: pd.Series) -> str:
     )
 
 
+def price_charts(ev: dict):
+    """A: 응답자별 희망가 → 리미트 덤벨,  B: 가격별 구매 가능 비율 곡선."""
+    ppl = ev["people"].dropna(subset=["희망가", "리미트"], how="all").copy()
+    if ppl.empty:
+        return
+    order = {k: i for i, k in enumerate(DECISION_COLORS)}
+    ppl["_o"] = ppl["구매의사"].map(order)
+    ppl = ppl.sort_values(["_o", "리미트"], ascending=[True, False])
+    ppl["이름"] = "응답자 " + ppl["응답자"].astype(str)
+    xmax = float(ppl[["희망가", "리미트"]].max().max()) * 1.12
+
+    st.markdown("**얼마까지 낼 생각인가** · ● 구매희망가 → ■ 가격 리미트")
+    fig = go.Figure()
+    for _, r in ppl.iterrows():
+        xs = [v for v in (r["희망가"], r["리미트"]) if pd.notna(v)]
+        if len(xs) == 2:
+            fig.add_scatter(x=xs, y=[r["이름"]] * 2, mode="lines", opacity=0.45, showlegend=False,
+                            line=dict(color=DECISION_COLORS[r["구매의사"]], width=4), hoverinfo="skip")
+    for label, color in DECISION_COLORS.items():
+        g = ppl[ppl["구매의사"] == label]
+        if g.empty:
+            continue
+        for col, sym in [("희망가", "circle"), ("리미트", "square")]:
+            gg = g.dropna(subset=[col])
+            fig.add_scatter(x=gg[col], y=gg["이름"], mode="markers", name=f"{label} · {col}",
+                            marker=dict(color=color, size=12, symbol=sym),
+                            hovertemplate=f"%{{y}} · {label}<br>{col} %{{x:,.0f}}원<extra></extra>")
+    for col, pos in [("희망가", "top left"), ("리미트", "top right")]:
+        m = ppl[col].mean()
+        if pd.notna(m):
+            fig.add_vline(x=m, line_dash="dash", line_color="#888", line_width=1.5,
+                          annotation_text=f"{col} 평균 {m:,.0f}원", annotation_position=pos,
+                          annotation_font_color="#666")
+    fig.update_layout(yaxis=dict(autorange="reversed", categoryorder="array", categoryarray=list(ppl["이름"])),
+                      xaxis=dict(range=[0, xmax], tickformat=",", ticksuffix="원"),
+                      legend=dict(orientation="h", y=-0.08, yanchor="top"))
+    show(fig, 140 + 30 * len(ppl), margin=dict(l=10, r=10, t=40, b=60))
+
+    dm = ev["demand"]
+    if dm:
+        st.markdown("**이 가격이면 몇 %가 살 수 있나** · 가격 리미트가 그 가격 이상인 응답자 비율")
+        fig = go.Figure(go.Scatter(
+            x=dm["prices"], y=dm["pct"], line_shape="hv", fill="tozeroy",
+            line=dict(color="#257de0", width=3), fillcolor="rgba(37,125,224,0.12)",
+            hovertemplate="%{x:,.0f}원이면 %{y:.0f}%<extra></extra>"))
+        fig.add_scatter(x=[dm["best_price"]], y=[dm["best_pct"]], mode="markers+text",
+                        marker=dict(size=14, color="#257de0"), textposition="middle right",
+                        text=[f"  예상 매출 최대: {dm['best_price']:,.0f}원 ({dm['best_pct']:.0f}%)"],
+                        hoverinfo="skip")
+        fig.update_layout(showlegend=False, xaxis=dict(tickformat=",", ticksuffix="원"),
+                          yaxis=dict(range=[0, 105], ticksuffix="%"))
+        show(fig, 340, margin=dict(l=10, r=10, t=20, b=10))
+        st.caption(f"리미트 응답 {dm['n']}명 기준. '예상 매출 최대'는 가격 × 살 수 있는 비율이 가장 큰 지점이에요. "
+                   "응답자가 적으면 한 명 차이로 크게 움직이니 대략적인 범위로 보세요.")
+
+
 def won(v) -> str:
     return "—" if pd.isna(v) else f"{v:,.0f}원"
 
@@ -162,11 +218,13 @@ if "eval" in res:
     st.markdown(f"**구매의사** (응답 {int(ev['decision_dist'].sum())}명)")
     st.markdown(purchase_pictogram(ev["decision_dist"]), unsafe_allow_html=True)
 
-    pt = ev["price_table"].copy()
-    for c in ["최소", "최대", "평균"]:
-        pt[c] = pt[c].map(won)
-    st.markdown("**가격** (0원은 무응답으로 제외)")
-    st.dataframe(pt, hide_index=True, width="stretch")
+    price_charts(ev)
+    with st.expander("가격 숫자로 보기"):
+        pt = ev["price_table"].copy()
+        for c in ["최소", "최대", "평균"]:
+            pt[c] = pt[c].map(won)
+        st.caption("0원은 무응답으로 제외")
+        st.dataframe(pt, hide_index=True, width="stretch")
     if ev["unknown_decisions"]:
         st.warning("구매의사에서 산다/고민/안산다로 분류 못 한 응답: " + ", ".join(ev["unknown_decisions"]))
 

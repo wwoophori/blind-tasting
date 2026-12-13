@@ -283,7 +283,22 @@ def evaluation_summary(df: pd.DataFrame) -> dict:
         "unknown_decisions": unknown,
         "price_table": price_table,
         "respondents": int(len(df)),
+        "people": pd.DataFrame({"응답자": range(1, len(df) + 1), "구매의사": label.values,
+                                "희망가": price.values, "리미트": limit.values}),
+        "demand": demand_curve(limit),
     }
+
+
+def demand_curve(limit: pd.Series, step: int = 5000) -> dict | None:
+    """가격별로 '리미트가 그 가격 이상인 응답자' 비율, 그리고 가격 × 비율이 최대인 가격."""
+    lim = limit.dropna()
+    if lim.empty:
+        return None
+    prices = np.arange(0, lim.max() * 1.1 + step, step)
+    pct = np.array([(lim >= p).mean() * 100 for p in prices])
+    best = int(np.argmax(prices * pct))
+    return {"prices": prices, "pct": pct, "best_price": float(prices[best]),
+            "best_pct": float(pct[best]), "n": int(len(lim))}
 
 
 # ─────────────────────────── 전체 실행 ───────────────────────────
