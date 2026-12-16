@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 import analysis as A
+import canva as V
 import charts as C
 import forms as F
 import llm as L
@@ -17,10 +18,10 @@ st.set_page_config(page_title="테이스팅 리포트", page_icon="🥃", layout
 
 
 def _load_latest_modules() -> str:
-    """바뀐 로컬 모듈(analysis/charts/forms/llm/review)을 다시 불러온다.
+    """바뀐 로컬 모듈(analysis/canva/charts/forms/llm/review)을 다시 불러온다.
     Streamlit은 app.py만 새로 읽고, 한 번 불러온 다른 .py 파일은 서버가 재시작될 때까지 예전 것을 쓰기 때문."""
     hashes = []
-    for m in (A, C, F, L, R):   # analysis를 먼저 (charts·review가 쓰므로)
+    for m in (A, V, C, F, L, R):   # analysis를 먼저 (charts·review가 쓰므로)
         current = hashlib.md5(Path(m.__file__).read_bytes()).hexdigest()
         if getattr(m, "_loaded_hash", None) != current:
             importlib.reload(m)
@@ -129,7 +130,8 @@ with st.sidebar:
     elif uploads:
         default_name = re.sub(r"(_?(nose|palate|finish)(_sum)?|_?종합평가)?\.(xlsx|xlsm|csv)$", "",
                               uploads[0].name, flags=re.I)
-    whisky = st.text_input("위스키 이름", value=default_name, key=f"name::{test_no}")
+    # 파일이 바뀌면 칸도 새로 만든다 (같은 key면 업로드 전 빈 값이 그대로 남음)
+    whisky = st.text_input("위스키 이름", value=default_name, key=f"name::{test_no}::{default_name}")
     # 0 처리 기준: 선호도(1~5점)의 0은 무응답으로 빼고,
     # 맛 강도·바디감·피니시 길이의 0은 bool 시트대로 '느끼지 못함 = 0점'으로 평균에 넣는다.
     zero_is_blank = False
@@ -168,7 +170,9 @@ with st.sidebar:
 
 stages = res["stages"]
 base = whisky or "tasting"
-facts_json = A.facts_to_json(A.build_facts(res, sheets, whisky))
+facts = A.build_facts(res, sheets, whisky)
+facts_json = A.facts_to_json(facts)
+canva_json = V.to_json(V.build_canva_values(facts, test_no))
 
 # ─────────────────────────── 0. 산출물 ───────────────────────────
 with st.container(border=True):
@@ -246,6 +250,12 @@ with st.container(border=True):
             if out["md"]:
                 with st.expander("촬영용 대본 미리보기"):
                     st.markdown(out["md"])
+
+    st.markdown("**⑤ Canva 데이터 묶음** · 영상 자료 덱(1·4~7·11~13쪽)에 넣을 숫자와 글자")
+    st.download_button("📥 Canva 데이터 받기", canva_json.encode("utf-8"), file_name=f"{base}_Canva데이터.json",
+                       mime="application/json", width="stretch", key="dl_canva")
+    st.caption("이 파일을 Claude에게 주고 \"지난 덱 복제해서 반영해 줘\"라고 하면 사본에 한 번에 넣어요. "
+               "추천/비추천·한줄평·별점은 비워 둬요.")
 
 # ─────────────────────────── 1. 종합평가 ───────────────────────────
 if "eval" in res:
