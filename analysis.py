@@ -55,10 +55,10 @@ EVAL_DECISION_COL = 8      # I: 구매의사
 EVAL_PRICE_COL = 9         # J: 구매희망가
 EVAL_LIMIT_COL = 10        # K: 가격리미트
 EVAL_TEXT_COLS = {"장점": 5, "단점": 6, "총평": 7}   # F, G, H
-# 주의: 시트 헤더가 한 칸씩 밀려 있어서 헤더 이름과 실제 내용이 다르다. 위치(내용) 기준으로 읽는다.
-EVAL_CASK_COL = 11         # L: 헤더는 '설문개선건의사항'이지만 실제로는 캐스크 추정
-EVAL_AGE_COL = 12          # M: 헤더는 '추정 캐스크 타입'이지만 실제로는 숙성 연수 추정
-EVAL_FEEDBACK_COL = 13     # N: 헤더는 '추정 숙성 년수'이지만 실제로는 설문 건의사항
+# L~N열 = 건의사항·캐스크 추정·숙성 연수 추정. 예전 엑셀은 열 이름이 한 칸씩 밀려 있어서(예전 CSV의 열 순서 때문)
+# 이름이나 위치 대신 내용으로 어느 열이 무엇인지 찾는다 (eval_guess_cols).
+EVAL_GUESS_COLS = (11, 12, 13)
+CASK_WORDS = r"셰리|쉐리|버번|sherry|bourbon|px|올로로소|피노|와인|포트|럼|캐스크|오크"
 
 # 점수 만점 (기존 대본 기준)
 SCORE_MAX = {"nose": 30, "palate": 30, "finish": 30, "balance": 10}
@@ -114,6 +114,19 @@ def load_workbook(files: list[tuple[str, bytes]]) -> tuple[dict[str, pd.DataFram
     return sheets, notes
 
 
+def _pref_value(v):
+    """선호도 칸 값. 같은 향미를 두 칸에 고르면 '2,3'처럼 들어오는데, 한 사람 한 응답으로 보고 평균(2.5)을 쓴다."""
+    if isinstance(v, str) and "," in v:
+        nums = pd.to_numeric(pd.Series([p.strip() for p in v.split(",")]), errors="coerce").dropna()
+        nums = nums[nums > 0]
+        return float(nums.mean()) if len(nums) else np.nan
+    return pd.to_numeric(v, errors="coerce")
+
+
+def _pref(df: pd.DataFrame) -> pd.DataFrame:
+    return df.apply(lambda col: col.map(_pref_value)).astype(float)
+
+
 def _num(df: pd.DataFrame) -> pd.DataFrame:
     return df.apply(pd.to_numeric, errors="coerce")
 
@@ -121,7 +134,7 @@ def _num(df: pd.DataFrame) -> pd.DataFrame:
 # ─────────────────────────── 선호도 (1~5점, 0=무응답) ───────────────────────────
 def preference_table(df: pd.DataFrame, stage: str) -> pd.DataFrame:
     a, b = STAGES[stage]["pref"]
-    data = _num(df.iloc[:, a:b])
+    data = _pref(df.iloc[:, a:b])
     data = data[(data >= 1) & (data <= 5)]
     out = pd.DataFrame({
         "향미": FLAVORS[: data.shape[1]],
@@ -230,7 +243,7 @@ def comments_table(sheets: dict[str, pd.DataFrame]) -> pd.DataFrame:
 def negative_details(df: pd.DataFrame, stage: str) -> pd.DataFrame:
     """1~2점을 준 향미마다, 그 응답자가 '같은 번호'로 남긴 코멘트만 골라 붙인다."""
     a, b = STAGES[stage]["pref"]
-    pref = _num(df.iloc[:, a:b])
+    pref = _pref(df.iloc[:, a:b])
     col = STAGES[stage]["comment"]
     comments = df.iloc[:, col] if df.shape[1] > col else pd.Series([np.nan] * len(df))
     rows = []
@@ -238,14 +251,14 @@ def negative_details(df: pd.DataFrame, stage: str) -> pd.DataFrame:
         parsed = parse_comment_cell(comments.iloc[idx])
         for j in range(pref.shape[1]):
             v = pref.iat[idx, j]
-            if pd.notna(v) and 1 <= v <= 2:
+            if pd.notna(v) and 1 <= v < 3:   # 부정 = 3점 미만 (두 번 고른 향미의 평균 2.5도 포함)
                 num = j + 1
                 related = [t for k, t in parsed if k == num]
                 rows.append({
                     "단계": STAGES[stage]["label"],
                     "응답자": idx + 1,
                     "향미": FLAVORS[j],
-                    "점수": int(v),
+                    "점수": int(v) if float(v).is_integer() else round(float(v), 1),
                     "그 향미에 남긴 코멘트": " · ".join(related) or "(코멘트 없음)",
                 })
     return pd.DataFrame(rows)
@@ -409,6 +422,23 @@ def _bool_sheet(sheets: dict, stage: str) -> pd.DataFrame | None:
     return None
 
 
+def eval_guess_cols(ev_df: pd.DataFrame) -> dict[str, int | None]:
+    """종합평가 L~N열 중 캐스크 추정·숙성 연수 추정 열을 내용으로 찾는다."""
+    cols = [c for c in EVAL_GUESS_COLS if ev_df is not None and ev_df.shape[1] > c]
+    if not cols:
+        return {"cask": None, "age": None}
+
+    def ratio(c, pattern):
+        v = ev_df.iloc[:, c].dropna().astype(str)
+        return v.str.contains(pattern, case=False, regex=True).mean() if len(v) else 0.0
+
+    cask = max(cols, key=lambda c: ratio(c, CASK_WORDS))
+    rest = [c for c in cols if c != cask]
+    age = max(rest, key=lambda c: ratio(c, r"^\s*\d+\s*(?:년|y|yo|years?)?")) if rest else None
+    return {"cask": cask if ratio(cask, CASK_WORDS) > 0.3 else None,
+            "age": age if age is not None and ratio(age, r"\d") > 0.5 else None}
+
+
 def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") -> dict:
     """다른 AI가 대본 검수·인사이트 작성에 그대로 쓸 수 있는 분석 결과.
     숫자는 모두 여기서 계산해 둔다 (AI가 직접 계산하지 않아도 되게)."""
@@ -518,7 +548,7 @@ def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") ->
         raw = []
         for s in stages:
             a, b = STAGES[s]["pref"]
-            d = _num(sheets[s].iloc[:, a:b])
+            d = _pref(sheets[s].iloc[:, a:b])
             raw.append(d[(d >= 1) & (d <= 5)].set_axis(FLAVORS_KO[: d.shape[1]], axis=1))
         allraw = pd.concat(raw)
         facts["flavor_preference_all_stages"] = sorted(
@@ -531,6 +561,7 @@ def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") ->
                                              for f, v in res["intensity_df"].sum(axis=1).sort_values(ascending=False).items()}
 
     # ── 응답자별 원자료 (누가 무엇을 썼는지 근거로 쓰기 위해)
+    gc = eval_guess_cols(ev_df) if ev_df is not None else {"cask": None, "age": None}
     rows = []
     for i in range(n):
         row: dict = {"응답자": i + 1}
@@ -541,8 +572,8 @@ def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") ->
                                                    _num(ev_df.iloc[[i], EVAL_SCORE_COLS[0]:EVAL_SCORE_COLS[1]]).iloc[0])}
             for name, col in EVAL_TEXT_COLS.items():
                 row[name] = _text(_col(ev_df, col).iloc[i])
-            row["캐스크_추정"] = _text(_col(ev_df, EVAL_CASK_COL).iloc[i])
-            row["숙성연수_추정"] = _text(_col(ev_df, EVAL_AGE_COL).iloc[i])
+            row["캐스크_추정"] = _text(ev_df.iloc[i, gc["cask"]]) if gc["cask"] is not None else None
+            row["숙성연수_추정"] = _text(ev_df.iloc[i, gc["age"]]) if gc["age"] is not None else None
         for s in STAGES:
             if s in sheets and i < len(sheets[s]):
                 df = sheets[s]
@@ -555,11 +586,11 @@ def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") ->
     facts["respondents"] = rows
 
     # ── 블라인드 추정 (캐스크 / 숙성 연수)
-    if ev_df is not None and ev_df.shape[1] > EVAL_AGE_COL:
-        cask = _col(ev_df, EVAL_CASK_COL).astype(str)
+    if gc["cask"] is not None and gc["age"] is not None:
+        cask = ev_df.iloc[:, gc["cask"]].astype(str)
         sherry = cask.str.contains("셰리|쉐리|sherry|px|PX|올로로소|피노", case=False, regex=True)
         bourbon = cask.str.contains("버번|bourbon", case=False, regex=True)
-        ages = pd.to_numeric(_col(ev_df, EVAL_AGE_COL).astype(str).str.extract(r"(\d+)")[0], errors="coerce")
+        ages = pd.to_numeric(ev_df.iloc[:, gc["age"]].astype(str).str.extract(r"(\d+)")[0], errors="coerce")
         facts["blind_guess"] = {
             "cask_mentions": {"셰리_언급": int(sherry.sum()), "버번만": int((bourbon & ~sherry).sum()),
                               "응답": int(cask.replace("nan", np.nan).notna().sum())},
@@ -576,7 +607,7 @@ def build_facts(res: dict, sheets: dict[str, pd.DataFrame], whisky: str = "") ->
             rated = np.zeros(n, dtype=bool)
             for s in stages:
                 a, _ = STAGES[s]["pref"]
-                v = _num(sheets[s].iloc[:, [a + fi]]).iloc[:, 0]
+                v = _pref(sheets[s].iloc[:, [a + fi]]).iloc[:, 0]
                 rated |= ((v >= 1) & (v <= 5)).fillna(False).to_numpy()
             if rated.any():
                 by[f] = {"평가한_사람": int(rated.sum()), **{d: int(((dec == d).to_numpy() & rated).sum())

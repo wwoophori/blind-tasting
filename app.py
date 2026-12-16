@@ -9,6 +9,7 @@ import streamlit as st
 
 import analysis as A
 import charts as C
+import forms as F
 import llm as L
 import review as R
 
@@ -16,10 +17,10 @@ st.set_page_config(page_title="테이스팅 리포트", page_icon="🥃", layout
 
 
 def _load_latest_modules() -> str:
-    """바뀐 로컬 모듈(analysis/charts/llm/review)을 다시 불러온다.
+    """바뀐 로컬 모듈(analysis/charts/forms/llm/review)을 다시 불러온다.
     Streamlit은 app.py만 새로 읽고, 한 번 불러온 다른 .py 파일은 서버가 재시작될 때까지 예전 것을 쓰기 때문."""
     hashes = []
-    for m in (A, C, L, R):   # analysis를 먼저 (charts·review가 쓰므로)
+    for m in (A, C, F, L, R):   # analysis를 먼저 (charts·review가 쓰므로)
         current = hashlib.md5(Path(m.__file__).read_bytes()).hexdigest()
         if getattr(m, "_loaded_hash", None) != current:
             importlib.reload(m)
@@ -32,9 +33,35 @@ def _load_latest_modules() -> str:
 ANALYSIS_VERSION = _load_latest_modules()
 
 
+@st.cache_data(show_spinner="구글폼 응답을 변환하는 중…")
+def convert_form(data: bytes, version: str):
+    """구글폼 CSV 전체 → 시트 10장 (모든 품목). 예전 변환 프로그램(ver2)과 같은 결과."""
+    return F.convert(F.read_form_csv(data))
+
+
+def find_form_csv(files: tuple) -> bytes | None:
+    """올린 파일 중 구글폼 원본 CSV가 있으면 그 내용을 돌려준다."""
+    for name, data in files:
+        if name.lower().endswith(".csv"):
+            try:
+                head = F.read_form_csv(data).head(0)
+            except Exception:
+                continue
+            if F.is_form_csv(head):
+                return data
+    return None
+
+
+def load_sheets(files: tuple, test_no: str | None, version: str):
+    form = find_form_csv(files)
+    if form is not None:
+        return F.slice_test(convert_form(form, version), test_no), []
+    return A.load_workbook(list(files))
+
+
 @st.cache_data(show_spinner="분석 중…")
-def analyze(files: tuple, zero_is_blank: bool, version: str):
-    sheets, notes = A.load_workbook(list(files))
+def analyze(files: tuple, test_no: str | None, zero_is_blank: bool, version: str):
+    sheets, notes = load_sheets(files, test_no, version)
     return A.run_all(sheets, zero_is_blank), notes, sorted(sheets), sheets
 
 
@@ -44,8 +71,8 @@ def wordcloud_image(words: tuple, font: str, version: str):
 
 
 @st.cache_data(show_spinner=False)
-def visual_zip(files: tuple, whisky: str, version: str):
-    sheets, _ = A.load_workbook(list(files))
+def visual_zip(files: tuple, test_no: str | None, whisky: str, version: str):
+    sheets, _ = load_sheets(files, test_no, version)
     return C.build_visual_zip(A.run_all(sheets), whisky)
 
 
@@ -72,16 +99,37 @@ def show(fig, height=380, margin=None):
 with st.sidebar:
     st.header("🥃 설문 파일 올리기")
     uploads = st.file_uploader(
-        "엑셀(.xlsx) 1개, 또는 시트별 CSV 여러 개",
+        "구글폼 응답 CSV, 또는 변환된 엑셀(.xlsx)",
         type=["xlsx", "xlsm", "csv"],
         accept_multiple_files=True,
-        help="CSV는 파일 이름 끝이 시트 이름이어야 해요. 예: 맥15_nose.csv, 맥15_nose_sum.csv, 맥15_종합평가.csv",
+        help="구글폼에서 내려받은 CSV를 그대로 올리면 품목 번호를 골라 바로 분석해요. "
+             "예전처럼 변환된 엑셀이나 시트별 CSV(파일 이름 끝이 시트 이름)를 올려도 돼요.",
     )
+    files = tuple((f.name, f.getvalue()) for f in uploads) if uploads else ()
+    form_bytes = find_form_csv(files) if files else None
+    test_no = None
     default_name = ""
-    if uploads:
+    if form_bytes is not None:
+        try:
+            all_sheets = convert_form(form_bytes, ANALYSIS_VERSION)
+        except Exception as e:
+            st.error(f"구글폼 CSV를 변환하지 못했어요: {e}")
+            st.stop()
+        counts = F.test_numbers(all_sheets)
+        options = list(counts.index)
+        test_no = st.selectbox("품목 번호 (TEST No.)", options, index=len(options) - 1,
+                               format_func=lambda t: f"{t} ({counts[t]}명)",
+                               help="최근 품목이 맨 아래에 있어요. 위스키 이름은 아래 칸에 적어 주세요.")
+        default_name = test_no
+        with st.expander("변환된 엑셀 받기"):
+            st.caption("예전 변환 프로그램(ver2)과 같은 형식이에요.")
+            st.download_button("이 품목만", F.to_excel(F.slice_test(all_sheets, test_no)),
+                               file_name=f"{test_no}.xlsx", width="stretch")
+            st.download_button("모든 품목", F.to_excel(all_sheets), file_name="전체_변환.xlsx", width="stretch")
+    elif uploads:
         default_name = re.sub(r"(_?(nose|palate|finish)(_sum)?|_?종합평가)?\.(xlsx|xlsm|csv)$", "",
                               uploads[0].name, flags=re.I)
-    whisky = st.text_input("위스키 이름", value=default_name)
+    whisky = st.text_input("위스키 이름", value=default_name, key=f"name::{test_no}")
     # 0 처리 기준: 선호도(1~5점)의 0은 무응답으로 빼고,
     # 맛 강도·바디감·피니시 길이의 0은 bool 시트대로 '느끼지 못함 = 0점'으로 평균에 넣는다.
     zero_is_blank = False
@@ -95,16 +143,15 @@ with st.sidebar:
 
 if not uploads:
     st.title("🥃 테이스팅 리포트")
-    st.info("왼쪽에서 설문 엑셀 파일을 올리면 분석 결과가 이 페이지에 한 번에 나와요.")
+    st.info("왼쪽에서 구글폼 응답 CSV(또는 변환된 엑셀)를 올리면 분석 결과가 이 페이지에 한 번에 나와요.")
     st.markdown(
         "**필요한 시트:** `nose`, `nose_sum`, `palate`, `palate_sum`, `finish`, `finish_sum`, `종합평가`  \n"
         "시트가 일부 없으면 그 부분만 빼고 보여줘요."
     )
     st.stop()
 
-files = tuple((f.name, f.getvalue()) for f in uploads)
 try:
-    res, notes, found, sheets = analyze(files, zero_is_blank, ANALYSIS_VERSION)
+    res, notes, found, sheets = analyze(files, test_no, zero_is_blank, ANALYSIS_VERSION)
 except Exception as e:  # 파일 형식이 예상과 다를 때 화면에 원인을 보여줌
     st.error(f"파일을 분석하지 못했어요: {e}")
     st.stop()
@@ -133,10 +180,10 @@ with st.container(border=True):
                            mime="application/json", width="stretch")
     with c2:
         st.markdown("**② 시각화 자료** · 영상용 1920×1080 PNG + 확대 가능한 HTML")
-        vkey = f"vis::{hash(files)}::{whisky}::{ANALYSIS_VERSION}"
+        vkey = f"vis::{hash(files)}::{test_no}::{whisky}::{ANALYSIS_VERSION}"
         if st.button("🖼️ 시각화 ZIP 만들기", width="stretch", key="make_vis"):
             with st.spinner("그래프를 이미지로 바꾸는 중… (30초~1분)"):
-                st.session_state[vkey] = visual_zip(files, whisky, ANALYSIS_VERSION)
+                st.session_state[vkey] = visual_zip(files, test_no, whisky, ANALYSIS_VERSION)
         if vkey in st.session_state:
             zbytes, vnotes = st.session_state[vkey]
             for n in vnotes:
@@ -153,7 +200,7 @@ with st.container(border=True):
                    "`ANTHROPIC_API_KEY = \"...\"` 또는 `GEMINI_API_KEY = \"...\"`를 넣어 주세요.")
     else:
         script_bytes = script_file.getvalue()
-        rkey = f"rev::{hash((files, script_bytes, style, whisky))}::{ANALYSIS_VERSION}"
+        rkey = f"rev::{hash((files, test_no, script_bytes, style, whisky))}::{ANALYSIS_VERSION}"
         if st.button(f"✍️ AI 검수 실행 ({'Claude' if provider == 'claude' else 'Gemini'} · {model})",
                      type="primary", width="stretch", key="run_review"):
             step = "1/3 분석 결과와 대본 대조"
